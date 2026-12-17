@@ -1,0 +1,14 @@
+# Large datasets & trained weights (share via Google Drive, not GitHub)
+dataset/
+runs/
+*.onnx
+*.pt
+*.pth
+
+# Python & IDE caches
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store
+.vscode/
