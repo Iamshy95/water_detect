@@ -7,6 +7,12 @@ Kept free of top-level OpenCV/PyTorch imports so both:
 can import this exact same module and guarantee 100% identical preprocessing.
 """
 
+import json
+import socket
+import struct
+import threading
+import time
+import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -299,10 +305,186 @@ def _try_open_camera(idx: int, width: int, height: int, fps: int):
     return None
 
 
+def _is_wsl() -> bool:
+    p = Path("/proc/version")
+    if not p.exists():
+        return False
+    return "microsoft" in p.read_text(encoding="utf-8", errors="ignore").lower()
+
+
+def _wsl_host_ips() -> List[str]:
+    """Return candidate Windows host IPv4 addresses reachable from WSL2 (pure Python)."""
+    ips: List[str] = []
+    route_file = Path("/proc/net/route")
+    if route_file.exists():
+        for line in route_file.read_text(encoding="utf-8", errors="ignore").splitlines()[1:]:
+            parts = line.split()
+            if len(parts) >= 3 and parts[1] == "00000000":
+                try:
+                    gw_ip = socket.inet_ntoa(struct.pack("<L", int(parts[2], 16)))
+                    if gw_ip not in ips:
+                        ips.append(gw_ip)
+                except Exception:
+                    pass
+    resolv = Path("/etc/resolv.conf")
+    if resolv.exists():
+        for line in resolv.read_text(encoding="utf-8", errors="ignore").splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2 and parts[0] == "nameserver":
+                ip = parts[1]
+                if not ip.startswith("127.") and not ip.startswith("10.255.255.") and ip not in ips:
+                    ips.append(ip)
+    return ips
+
+
+def _normalize_bridge_video_url(url: str) -> str:
+    u = url.strip()
+    if not u.startswith(("http://", "https://")):
+        u = "http://" + u
+    u_no_slash = u.rstrip("/")
+    # If caller passed just http://host:port, default to /video
+    if u_no_slash.count("/") == 2:
+        return u_no_slash + "/video"
+    return u
+
+
+def discover_camera_bridge_url(port: int = 5000, timeout_s: float = 0.6) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """Probe localhost and WSL2 Windows host gateway for a running win_cam_bridge.py server."""
+    hosts = ["127.0.0.1"] + [ip for ip in _wsl_host_ips() if ip != "127.0.0.1"]
+    for host in hosts:
+        health_url = f"http://{host}:{port}/health"
+        try:
+            with urllib.request.urlopen(health_url, timeout=timeout_s) as resp:
+                if resp.status == 200:
+                    data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                    if isinstance(data, dict) and data.get("ok"):
+                        return f"http://{host}:{port}/video", data
+        except Exception:
+            continue
+    return None
+
+
+class HttpMjpegCapture:
+    """Low-latency HTTP MJPEG reader (drop-in replacement for cv2.VideoCapture).
+
+    Drains the MJPEG stream in a background thread and keeps ONLY the newest JPEG frame,
+    avoiding the multi-frame buffering lag of OpenCV/FFmpeg HTTP capture.
+    """
+
+    def __init__(self, url: str, startup_timeout_s: float = 3.5):
+        self.url = _normalize_bridge_video_url(url)
+        self._cond = threading.Condition()
+        self._stop = threading.Event()
+        self._jpeg: Optional[bytes] = None
+        self._seq = 0
+        self._last_read_seq = 0
+        self._last_error = ""
+        self._thread = threading.Thread(target=self._reader_loop, daemon=True)
+        self._thread.start()
+
+        deadline = time.monotonic() + startup_timeout_s
+        with self._cond:
+            while self._seq == 0 and not self._stop.is_set():
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self._cond.wait(timeout=rem)
+
+    def _publish(self, jpeg_bytes: bytes):
+        with self._cond:
+            self._jpeg = jpeg_bytes
+            self._seq += 1
+            self._cond.notify_all()
+
+    def _reader_loop(self):
+        while not self._stop.is_set():
+            try:
+                req = urllib.request.Request(self.url, headers={"Cache-Control": "no-cache"})
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    buf = bytearray()
+                    while not self._stop.is_set():
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                        # Extract all complete JPEG frames in buffer and keep the newest
+                        newest: Optional[bytes] = None
+                        while True:
+                            soi = buf.find(b"\xff\xd8")
+                            if soi < 0:
+                                if len(buf) > 4096:
+                                    del buf[:-2]
+                                break
+                            if soi > 0:
+                                del buf[:soi]
+                            eoi = buf.find(b"\xff\xd9", 2)
+                            if eoi < 0:
+                                break
+                            newest = bytes(buf[: eoi + 2])
+                            del buf[: eoi + 2]
+                        if newest is not None:
+                            self._publish(newest)
+            except Exception as exc:
+                self._last_error = str(exc)
+                if not self._stop.is_set():
+                    time.sleep(0.25)
+
+    def isOpened(self) -> bool:
+        return (not self._stop.is_set()) and (self._seq > 0)
+
+    def read(self, timeout_s: float = 3.0) -> Tuple[bool, Optional[np.ndarray]]:
+        import cv2
+
+        with self._cond:
+            if self._seq == self._last_read_seq and not self._stop.is_set():
+                self._cond.wait_for(lambda: self._seq != self._last_read_seq or self._stop.is_set(), timeout=timeout_s)
+            if self._stop.is_set() or self._jpeg is None:
+                return False, None
+            jpeg = self._jpeg
+            self._last_read_seq = self._seq
+
+        arr = np.frombuffer(jpeg, dtype=np.uint8)
+        frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if frame is None or frame.size == 0:
+            return False, None
+        return True, frame
+
+    def release(self):
+        self._stop.set()
+        with self._cond:
+            self._cond.notify_all()
+        self._thread.join(timeout=1.5)
+
+
 def open_usb_camera(
-    camera_idx: Optional[int] = None, width: int = 1280, height: int = 960, fps: int = 30
+    camera_idx: Optional[int] = None,
+    width: int = 1280,
+    height: int = 960,
+    fps: int = 30,
+    camera_url: Optional[str] = None,
 ) -> Tuple[Any, int, str]:
-    """Open the external USB RGB camera (auto-detecting if camera_idx is None)."""
+    """Open the external USB RGB camera (auto-detecting V4L2 or Windows WSL2 HTTP bridge)."""
+    if camera_url:
+        if camera_url.strip().lower() == "auto":
+            found = discover_camera_bridge_url()
+            if found is None:
+                tried = ["127.0.0.1"] + [ip for ip in _wsl_host_ips() if ip != "127.0.0.1"]
+                tried_str = ", ".join(f"http://{h}:5000" for h in tried)
+                raise RuntimeError(
+                    f"Windows camera bridge not found (probed: {tried_str}). "
+                    f"Start `python win_cam_bridge.py` on Windows and allow Windows Firewall for port 5000."
+                )
+            video_url, info = found
+        else:
+            video_url = _normalize_bridge_video_url(camera_url)
+            info = {}
+        cap = HttpMjpegCapture(video_url)
+        if not cap.isOpened():
+            cap.release()
+            raise RuntimeError(f"Failed to receive frames from camera bridge: {video_url}")
+        cam_note = f"cam {info['camera']}" if "camera" in info else "MJPEG"
+        return cap, -1, f"HTTP Bridge ({video_url}, {cam_note})"
+
     devs = list_v4l2_devices()
     dev_map = dict(devs)
 
@@ -333,7 +515,26 @@ def open_usb_camera(
             if cap is not None:
                 return cap, idx, name
 
+    # Fallback: auto-discover Windows-to-WSL2 HTTP camera bridge (win_cam_bridge.py)
+    bridge = discover_camera_bridge_url()
+    if bridge is not None:
+        video_url, info = bridge
+        cap = HttpMjpegCapture(video_url)
+        if cap.isOpened():
+            cam_note = f"cam {info['camera']}" if "camera" in info else "MJPEG"
+            return cap, -1, f"HTTP Bridge ({video_url}, {cam_note})"
+        cap.release()
+
     listed = ", ".join(f"/dev/video{i} ({n})" for i, n in devs) or "none found"
+    if _is_wsl():
+        tried = ["127.0.0.1"] + [ip for ip in _wsl_host_ips() if ip != "127.0.0.1"]
+        tried_str = ", ".join(f"http://{h}:5000" for h in tried)
+        raise RuntimeError(
+            f"WSL2 environment detected with no /dev/video* camera and no Windows bridge reachable "
+            f"(probed: {tried_str}).\n"
+            f"1) On Windows PowerShell/CMD, run:  python win_cam_bridge.py\n"
+            f"2) Allow Windows Firewall (Private + Public) for Python / port 5000, then retry."
+        )
     raise RuntimeError(
         f"No working USB RGB camera found (detected devices: {listed}). "
         f"Plug in the USB camera or pass --camera <N>."

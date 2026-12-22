@@ -18,6 +18,7 @@ water_detect/
 │   └── floor_lut.npz        # 10cm/35° 거치대 고정 바닥 평면 LUT
 ├── preprocess.py            # 바닥 평면 정합 및 카메라 유틸리티
 ├── collect_dataset.py       # 다중 채널 데이터 수집기 (ROS 2 + USB RGB)
+├── win_cam_bridge.py        # WSL2 사용자용 Windows USB 카메라 브릿지
 └── README.md
 ```
 
@@ -87,6 +88,30 @@ python3 collect_dataset.py --user name --scene floor
 
 - `--scene` 예시: `tile1`, `carpet`, `wood`, `corridor` *(바닥 1종당 한 번만 실행해서 밝음/어두움 120장을 그대로 이어서 촬영하면 됩니다)*
 - 외장 카메라 대신 내장 웹캠이 잡히는 경우 `--camera 4` 처럼 `/dev/videoN` 번호를 직접 지정하세요.
+
+### WSL2 사용자용 USB 카메라 연결 (Windows 브릿지)
+WSL2에서는 HYBO Lite는 인식되지만 USB RGB 카메라(`/dev/video*`)가 기본으로 잡히지 않습니다.
+`usbipd` 나 커널 빌드 없이, **Windows에서 브릿지 스크립트만 켜둔 채** WSL2에서 수집기를 실행하면 자동 연결됩니다.
+
+1. **Windows (PowerShell 또는 CMD)** 에서 최초 1회 OpenCV 설치 후 브릿지 실행:
+   ```powershell
+   pip install opencv-python
+   python win_cam_bridge.py
+   ```
+   *(WSL2에 있는 파일을 Windows에서 바로 실행할 수도 있습니다: `python \\wsl$\Ubuntu\home\본인계정\water_detect\win_cam_bridge.py`)*
+2. Windows 크롬에서 **`http://localhost:5000`** 을 열어 외장 USB 카메라 화면이 나오는지 확인합니다.
+   - 내장 웹캠이 나오면 `python win_cam_bridge.py --camera 1` 처럼 번호를 바꿔 실행하세요. (`--list` 로 번호 확인 가능)
+   - Windows 방화벽 팝업이 뜨면 **개인/공용 네트워크 모두 허용**을 눌러주세요.
+3. 위 창을 켜둔 상태로 **WSL2**에서 평소처럼 `collect_dataset.py` 를 실행하면 자동으로 연결됩니다:
+   ```bash
+   source /opt/ros/jazzy/setup.bash
+   cd ~/water_detect
+   python3 collect_dataset.py --user name --scene floor
+   ```
+   *(방화벽 때문에 WSL2에서 연결이 안 되면, Windows PowerShell을 **관리자 권한**으로 열어 아래 1줄을 최초 1회 실행하세요)*:
+   ```powershell
+   New-NetFirewallRule -DisplayName "WSL2 Cam Bridge" -Direction Inbound -Protocol TCP -LocalPort 5000 -Action Allow
+   ```
 
 ### 조작 키
 | 키 | 기능 |

@@ -239,6 +239,7 @@ def main():
     parser.add_argument("--out", type=Path, default=DEFAULT_DATASET_DIR, help="Output dataset directory")
     parser.add_argument("--floor-lut", type=Path, default=DEFAULT_FLOOR_LUT, help="Path to calib/floor_lut.npz")
     parser.add_argument("--camera", type=int, default=None, help="Override /dev/video<N> (auto-detects USB cam if omitted)")
+    parser.add_argument("--camera-url", default=None, help="Windows camera bridge URL for WSL2 (e.g. http://127.0.0.1:5000/video or 'auto')")
     parser.add_argument("--topic-prefix", default="", help="Auto-discovers /ilidar_lite_* if omitted")
     parser.add_argument("--no-raw-rgb", action="store_true", help="Skip saving full-res 1280x960 raw RGB JPG (default: saved)")
     args = parser.parse_args()
@@ -260,13 +261,14 @@ def main():
     manifest_rows = load_manifest(manifest_path)
     counts = count_existing(out_dir)
 
-    cap, cam_idx, cam_name = open_usb_camera(args.camera)
+    cap, cam_idx, cam_name = open_usb_camera(args.camera, camera_url=args.camera_url)
     ok_chk, frm_chk = cap.read()
+    cam_label = f"/dev/video{cam_idx} ({cam_name})" if cam_idx >= 0 else cam_name
     if not ok_chk or frm_chk is None:
         cap.release()
-        raise SystemExit(f"Cannot read test frame from /dev/video{cam_idx}")
+        raise SystemExit(f"Cannot read test frame from {cam_label}")
     src_h, src_w = frm_chk.shape[:2]
-    print(f"[CAMERA] Opened /dev/video{cam_idx} ({cam_name}) | actual={src_w}x{src_h}")
+    print(f"[CAMERA] Opened {cam_label} | actual={src_w}x{src_h}")
     if (src_w, src_h) != (aligner.rgb_w, aligner.rgb_h):
         print(
             f"[WARN] Camera resolution {src_w}x{src_h} != expected {aligner.rgb_w}x{aligner.rgb_h}. "
