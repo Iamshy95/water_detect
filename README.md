@@ -82,7 +82,7 @@ ros2 launch ilidar_lite_ros2 lite.launch.py
 ```bash
 source /opt/ros/jazzy/setup.bash
 cd ~/water_detect
-python3 collect_dataset.py --user kim --scene tile1
+python3 collect_dataset.py --user name --scene floor
 ```
 
 - `--scene` 예시: `tile1`, `carpet`, `wood`, `corridor` *(바닥 1종당 한 번만 실행해서 밝음/어두움 120장을 그대로 이어서 촬영하면 됩니다)*
