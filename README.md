@@ -57,10 +57,10 @@ HYBO iTFS-LITE-3를 USB-C로 연결하면 리눅스에 USB 네트워크 인터�
 ```bash
 ip addr | grep -E "10\.1\.225|enx|usb"
 ```
-자동 IP가 할당되지 않은 경우:
+자동 IP가 할당되지 않은 경우 (`enx...` 자리에 위에서 확인한 인터페이스명 입력):
 ```bash
-sudo ip addr add 10.1.225.2/30 dev <인터페이스명>
-sudo ip link set <인터페이스명> up
+sudo ip addr add 10.1.225.2/30 dev enx...
+sudo ip link set enx... up
 ```
 
 ---
@@ -77,16 +77,16 @@ ros2 launch ilidar_lite_ros2 lite.launch.py
 ```
 
 ### 터미널 2: 데이터 수집기 실행
-`--user` 에 이름(영문), `--scene` 에 바닥 이름을 적어 실행합니다. (외장 USB RGB 카메라는 자동 탐지됩니다.)
+`--user` 에 영문 이름, `--scene` 에 바닥 이름을 적어 실행합니다. (외장 USB RGB 카메라는 자동 탐지됩니다.)
 
 ```bash
 source /opt/ros/jazzy/setup.bash
 cd ~/water_detect
-python3 collect_dataset.py --user <이름> --scene <바닥이름>
+python3 collect_dataset.py --user kim --scene tile1
 ```
 
 - `--scene` 예시: `tile1`, `carpet`, `wood`, `corridor` *(바닥 1종당 한 번만 실행해서 밝음/어두움 120장을 그대로 이어서 촬영하면 됩니다)*
-- 외장 카메라 대신 내장 웹캠이 잡히는 경우 `--camera <번호>` 로 `/dev/videoN` 을 직접 지정하세요.
+- 외장 카메라 대신 내장 웹캠이 잡히는 경우 `--camera 4` 처럼 `/dev/videoN` 번호를 직접 지정하세요.
 
 ### 조작 키
 | 키 | 기능 |
@@ -121,7 +121,7 @@ python3 collect_dataset.py --user <이름> --scene <바닥이름>
 ├── no_water/*.npz     # 물 없음 (정렬 218×160 + 원본 Lite 320×240 RAW)
 ├── water/*.npz        # 물 있음 (정렬 218×160 + 원본 Lite 320×240 RAW)
 ├── raw_rgb/           # 원본 풀해상도 RGB (1280×960 JPG)
-├── previews/          # 육안 검수용 3분할 썸네일 JPG
+├── previews/          # 육안 검수용 2×2 썸네일 JPG
 └── manifest.csv       # 촬영 메타데이터 (라벨·사용자·바닥·동기화 시간차)
 ```
 
@@ -134,4 +134,4 @@ python3 collect_dataset.py --user <이름> --scene <바닥이름>
 ## 4. 트러블슈팅
 
 - **HYBO 드라이버가 데이터를 받지 못할 때**: `iViewer` 가 켜져 있으면 UDP 포트 `7256` 이 충돌합니다. `iViewer` 를 종료한 뒤 드라이버를 실행하세요.
-- **USB 카메라 번호 확인**: `ls /sys/class/video4linux/video*/name` 으로 확인 후 `--camera <N>` 으로 지정하세요.
+- **USB 카메라 번호 확인**: `ls /sys/class/video4linux/video*/name` 으로 확인 후 `--camera 4` 처럼 번호를 지정하세요.
