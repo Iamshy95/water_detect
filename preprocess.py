@@ -27,14 +27,16 @@ IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(3, 1, 1
 # Fixed physical normalization constants (frame-independent so live == train!)
 DEPTH_MAX_MM = np.float32(2000.0)
 DEPTH_RESIDUAL_CLIP_MM = np.float32(60.0)
+DEPTH_HEIGHT_CLIP_MM = np.float32(30.0)
 AMP_RAW_MAX = np.float32(15000.0)
 AMP_DIST3_MAX = np.float32(40.0)
 LOG_U16_HALF = np.float32(np.log1p(65535.0) * 0.5)  # ~5.5451774 -> maps [0, 65535] to [-1, +1]
 
-AMP_MODES = ("raw", "log", "dist3", "gauss")
-DEPTH_MODES = ("raw", "residual")
+AMP_MODES = ("raw", "log", "dist3", "gauss", "gauss_x")
+DEPTH_MODES = ("raw", "residual", "height")
 
 _FLOOR_X_CACHE: Dict[str, np.ndarray] = {}
+_FLOOR_HEIGHT_COEFF_CACHE: Dict[str, Tuple[np.ndarray, np.float32]] = {}
 _GAUSS_KERNEL_CACHE: Dict[int, np.ndarray] = {}
 
 
@@ -48,25 +50,52 @@ def load_floor_x_mm(lut_path: Path = DEFAULT_FLOOR_LUT) -> np.ndarray:
     return _FLOOR_X_CACHE[key]
 
 
-def _gaussian_blur_2d_numpy(img: np.ndarray, sigma: int = 15) -> np.ndarray:
-    """Fast pure-NumPy separable 2D Gaussian blur (bit-identical in .venv & system Python)."""
+def load_floor_height_coeffs(
+    lut_path: Path = DEFAULT_FLOOR_LUT, calib_path: Path = DEFAULT_CALIB_PATH
+) -> Tuple[np.ndarray, np.float32]:
+    """Return cached (n_dot_r, plane_d_mm) so H_mm = depth_mm * n_dot_r + plane_d_mm."""
+    key = f"{Path(lut_path).resolve()}|{Path(calib_path).resolve()}"
+    if key not in _FLOOR_HEIGHT_COEFF_CACHE:
+        fl = np.load(lut_path, allow_pickle=True)
+        cb = np.load(calib_path, allow_pickle=True)
+        x0, y0, x1, y1 = [int(v) for v in fl["inscribed_crop"]]
+        ox = cb["ox_map"][y0:y1, x0:x1].astype(np.float32)
+        oy = cb["oy_map"][y0:y1, x0:x1].astype(np.float32)
+        n = fl["plane_n"].astype(np.float32).ravel()
+        n_dot_r = (n[0] - n[1] * ox - n[2] * oy).astype(np.float32)
+        d_mm = np.float32(float(fl["plane_d"]) * 1000.0)
+        _FLOOR_HEIGHT_COEFF_CACHE[key] = (n_dot_r, d_mm)
+    return _FLOOR_HEIGHT_COEFF_CACHE[key]
+
+
+def _gaussian_kernel_1d(sigma: int) -> np.ndarray:
     if sigma not in _GAUSS_KERNEL_CACHE:
         radius = int(3 * sigma)
         xs = np.arange(-radius, radius + 1, dtype=np.float32)
         k = np.exp(-0.5 * (xs / float(sigma)) ** 2)
         k /= k.sum()
         _GAUSS_KERNEL_CACHE[sigma] = k
-    k = _GAUSS_KERNEL_CACHE[sigma]
+    return _GAUSS_KERNEL_CACHE[sigma]
+
+
+def _gaussian_blur_1d_x_numpy(img: np.ndarray, sigma: int = 25) -> np.ndarray:
+    """Fast pure-NumPy 1D horizontal-only Gaussian blur (same-distance floor reference)."""
+    k = _gaussian_kernel_1d(sigma)
     r = k.size // 2
-    # Horizontal pass
     pad_x = np.pad(img, ((0, 0), (r, r)), mode="reflect")
-    # Vectorized sliding window via strides
     h, w = img.shape
     s0, s1 = pad_x.strides
     win_x = np.lib.stride_tricks.as_strided(pad_x, shape=(h, w, k.size), strides=(s0, s1, s1))
-    tmp = np.tensordot(win_x, k, axes=([2], [0])).astype(np.float32)
-    # Vertical pass
+    return np.tensordot(win_x, k, axes=([2], [0])).astype(np.float32)
+
+
+def _gaussian_blur_2d_numpy(img: np.ndarray, sigma: int = 15) -> np.ndarray:
+    """Fast pure-NumPy separable 2D Gaussian blur (bit-identical in .venv & system Python)."""
+    k = _gaussian_kernel_1d(sigma)
+    r = k.size // 2
+    tmp = _gaussian_blur_1d_x_numpy(img, sigma=sigma)
     pad_y = np.pad(tmp, ((r, r), (0, 0)), mode="reflect")
+    h, w = img.shape
     s0, s1 = pad_y.strides
     win_y = np.lib.stride_tricks.as_strided(pad_y, shape=(h, w, k.size), strides=(s0, s1, s0))
     return np.tensordot(win_y, k, axes=([2], [0])).astype(np.float32)
@@ -86,6 +115,10 @@ def _normalize_amp(amp_u16: np.ndarray, amp_mode: str, lut_path: Path = DEFAULT_
         bg = _gaussian_blur_2d_numpy(a, sigma=15)
         ratio = a / (bg + np.float32(1.0)) - np.float32(1.0)
         return np.clip(ratio / np.float32(0.25), -1.0, 1.0).astype(np.float32)
+    if amp_mode == "gauss_x":
+        bg = _gaussian_blur_1d_x_numpy(a, sigma=25)
+        ratio = a / (bg + np.float32(1.0)) - np.float32(1.0)
+        return np.clip(ratio / np.float32(0.25), -1.0, 1.0).astype(np.float32)
     raise ValueError(f"Unknown amp_mode={amp_mode!r}; expected one of {AMP_MODES}")
 
 
@@ -98,6 +131,11 @@ def _normalize_depth(depth_u16: np.ndarray, depth_mode: str, lut_path: Path = DE
         valid = depth_u16 > 0
         diff = np.where(valid, d - floor_mm, np.float32(0.0))
         return np.clip(diff / DEPTH_RESIDUAL_CLIP_MM, -1.0, 1.0).astype(np.float32)
+    if depth_mode == "height":
+        n_dot_r, d_mm = load_floor_height_coeffs(lut_path)
+        valid = depth_u16 > 0
+        h_mm = np.where(valid, d * n_dot_r + d_mm, np.float32(0.0))
+        return np.clip(h_mm / DEPTH_HEIGHT_CLIP_MM, -1.0, 1.0).astype(np.float32)
     raise ValueError(f"Unknown depth_mode={depth_mode!r}; expected one of {DEPTH_MODES}")
 
 BUILTIN_CAM_KEYWORDS = (

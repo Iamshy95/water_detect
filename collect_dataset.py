@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""Team-ready 5-channel (RGB + Depth + Amplitude) water dataset collector.
+"""Clean 5-channel (RGB + Depth + Amplitude) water dataset collector.
 
-Uses calib/floor_lut.npz to capture zero-wobble aligned 218x160 samples from
-USB RGB camera + HYBO iTFS-LITE-3 (ROS 2) with collision-free filenames for
-easy merging across teammates via Google Drive.
+Displays 3 non-overlapping panels side-by-side:
+  [RGB (218x160)] | [Amp 2D Gauss (applied on full 320x240 then cropped)] | [Depth]
 
-Keys:
-  1       : Set label = no_water (blue/teal banner)
-  2       : Set label = water    (red/orange banner)
-  SPACE   : Capture 1 sample now
-  a       : Toggle Auto-Capture (every --interval seconds)
-  z       : Undo last captured sample (deletes npz + preview + csv row)
-  c       : Toggle Amplitude preview scaling (p1_99 / log)
+Saved data (.npz) is ALWAYS 100% untouched RAW (uint8 RGB + uint16 Depth/Amp/Int),
+aligned via calib/floor_lut.npz with nearest-timestamp RGB-Lite matching.
+
+Keys (5 keys only):
+  1       : Set label = no_water
+  2       : Set label = water
+  SPACE   : Capture 1 sample
+  z       : Undo last captured sample
   q / ESC : Quit
 """
 
@@ -39,7 +39,6 @@ from preprocess import (
     DEFAULT_DATASET_DIR,
     DEFAULT_FLOOR_LUT,
     FloorLutAligner,
-    colorize_amp,
     colorize_depth,
     open_usb_camera,
 )
@@ -57,19 +56,18 @@ def sanitize_tag(text: str, fallback: str = "default") -> str:
     return clean[:24] if clean else fallback
 
 
-def decode_ros_image(msg: Image) -> FrameSample:
+def decode_ros_image_u16(msg: Image, slot: str) -> FrameSample:
+    """Decode ROS 2 Image strictly enforcing 16-bit RAW (mono16) for ToF quality."""
     enc = msg.encoding.lower()
-    if enc == "mono16":
-        dtype = np.dtype(">u2" if msg.is_bigendian else "<u2")
-        arr = np.ndarray(
-            (msg.height, msg.width), dtype=dtype, buffer=msg.data, strides=(msg.step, 2)
-        ).astype(np.uint16, copy=True)
-    elif enc == "mono8":
-        arr = np.ndarray(
-            (msg.height, msg.width), dtype=np.uint8, buffer=msg.data, strides=(msg.step, 1)
-        ).copy()
-    else:
-        raise ValueError(f"Unsupported ROS Image encoding: {msg.encoding!r}")
+    if enc != "mono16":
+        raise ValueError(
+            f"Expected 16-bit RAW ('mono16') on {slot}, got {msg.encoding!r}. "
+            f"Check HYBO Lite driver DATA_OUTPUT config."
+        )
+    dtype = np.dtype(">u2" if msg.is_bigendian else "<u2")
+    arr = np.ndarray(
+        (msg.height, msg.width), dtype=dtype, buffer=msg.data, strides=(msg.step, 2)
+    ).astype(np.uint16, copy=True)
     stamp_ns = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
     return FrameSample(time.monotonic_ns(), stamp_ns, arr)
 
@@ -94,7 +92,7 @@ class LiteCollectorSub(Node):
         super().__init__("water_dataset_collector")
         self.prefix = prefix.rstrip("/")
         self._lock = Lock()
-        self._bufs = {k: deque(maxlen=15) for k in ("depth", "amplitude", "intensity")}
+        self._bufs = {k: deque(maxlen=20) for k in ("depth", "amplitude", "intensity")}
         for slot in ("depth", "amplitude", "intensity"):
             self.create_subscription(
                 Image,
@@ -105,27 +103,39 @@ class LiteCollectorSub(Node):
 
     def _on_img(self, slot: str, msg: Image):
         try:
-            sample = decode_ros_image(msg)
+            sample = decode_ros_image_u16(msg, slot)
             with self._lock:
                 self._bufs[slot].append(sample)
         except Exception as exc:
             self.get_logger().error(f"{slot} decode error: {exc}")
 
-    def synced_snapshot(self) -> Optional[Dict[str, FrameSample]]:
+    def synced_snapshot(self, target_ns: Optional[int] = None) -> Optional[Dict[str, FrameSample]]:
+        """Return timestamp-synced Lite bundle closest in receipt time to target_ns (RGB)."""
         with self._lock:
             if not self._bufs["depth"] or not self._bufs["amplitude"]:
                 return None
             req = [k for k in ("depth", "amplitude", "intensity") if self._bufs[k]]
             common = set.intersection(*(set(s.stamp_ns for s in self._bufs[k]) for k in req))
             if common:
-                best = max(common)
+                # Build candidate bundles for every synced ROS timestamp
+                if target_ns is None:
+                    best_stamp = max(common)
+                else:
+                    # Pick the synced Lite bundle whose receipt time is closest to RGB receipt time
+                    best_stamp = min(
+                        common,
+                        key=lambda st: min(
+                            abs(s.received_ns - target_ns) for s in self._bufs["amplitude"] if s.stamp_ns == st
+                        ),
+                    )
                 out = {}
                 for k in req:
                     for s in reversed(self._bufs[k]):
-                        if s.stamp_ns == best:
+                        if s.stamp_ns == best_stamp:
                             out[k] = s
                             break
                 return out
+            # Fallback if topics haven't aligned yet
             return {k: self._bufs[k][-1] for k in req}
 
 
@@ -137,6 +147,8 @@ MANIFEST_FIELDS = [
     "timestamp",
     "height",
     "width",
+    "rgb_src_wh",
+    "rgb_to_lite_ms",
     "depth_valid_pct",
     "amp_median",
     "lite_stamp_ns",
@@ -146,7 +158,7 @@ MANIFEST_FIELDS = [
 
 def rewrite_manifest(manifest_path: Path, rows: List[Dict[str, str]]):
     with manifest_path.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=MANIFEST_FIELDS)
+        writer = csv.DictWriter(f, fieldnames=MANIFEST_FIELDS, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
 
@@ -166,39 +178,53 @@ def count_existing(out_dir: Path) -> Dict[str, int]:
     return counts
 
 
-def make_preview_panels(aligned: Dict[str, np.ndarray], amp_scale: str) -> Tuple[np.ndarray, np.ndarray]:
-    """Return (3-panel display image 1260x315, compact preview image 654x160)."""
-    rgb = aligned["rgb"]
-    amp_vis = colorize_amp(aligned["amplitude"], mode=amp_scale)
-    dep_vis = colorize_depth(aligned["depth"])
+def colorize_amp_gauss_full(amp_raw_u16: np.ndarray, crop: Tuple[int, int, int, int]) -> np.ndarray:
+    """Apply 2D Gaussian ratio on FULL 320x240 raw Amplitude first, then crop to 218x160.
 
-    amp_ov = cv2.addWeighted(rgb, 0.50, amp_vis, 0.50, 0)
-    dep_ov = cv2.addWeighted(rgb, 0.55, dep_vis, 0.45, 0)
-    compact = np.hstack([rgb, amp_ov, dep_ov])
+    Running Gaussian before cropping uses real outer Lite pixels instead of mirror padding,
+    keeping edge/corner water puddles crisp with zero boundary artifacts (~0.15 ms).
+    """
+    a = amp_raw_u16.astype(np.float32)
+    bg = cv2.GaussianBlur(a, (0, 0), sigmaX=15, sigmaY=15)
+    ratio = a / (bg + np.float32(1.0)) - np.float32(1.0)
+    x0, y0, x1, y1 = crop
+    r_crop = ratio[y0:y1, x0:x1]
+    u8 = (np.clip((r_crop + 0.25) / 0.50, 0.0, 1.0) * 255.0).astype(np.uint8)
+    return cv2.applyColorMap(u8, cv2.COLORMAP_INFERNO)
+
+
+def make_preview_panels(
+    aligned: Dict[str, np.ndarray], amp_raw: np.ndarray, crop: Tuple[int, int, int, int]
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Return (3-panel live display 1260x308, compact preview 654x160) — NO blending."""
+    rgb = aligned["rgb"]
+    amp_g = colorize_amp_gauss_full(amp_raw, crop)
+    dep_v = colorize_depth(aligned["depth"])
+
+    compact = np.hstack([rgb, amp_g, dep_v])
 
     pw, ph = 420, 308
     p_rgb = cv2.resize(rgb, (pw, ph), interpolation=cv2.INTER_LINEAR)
-    p_amp = cv2.resize(amp_ov, (pw, ph), interpolation=cv2.INTER_LINEAR)
-    p_dep = cv2.resize(dep_ov, (pw, ph), interpolation=cv2.INTER_LINEAR)
+    p_amp = cv2.resize(amp_g, (pw, ph), interpolation=cv2.INTER_LINEAR)
+    p_dep = cv2.resize(dep_v, (pw, ph), interpolation=cv2.INTER_LINEAR)
     for img, lbl in (
-        (p_rgb, f"Model RGB ({rgb.shape[1]}x{rgb.shape[0]})"),
-        (p_amp, f"RGB + Amp Overlay ({amp_scale})"),
-        (p_dep, "RGB + Depth Overlay"),
+        (p_rgb, f"RGB ({rgb.shape[1]}x{rgb.shape[0]})"),
+        (p_amp, "Amp 2D Gauss (full 320x240 -> crop)"),
+        (p_dep, "Depth"),
     ):
         cv2.rectangle(img, (0, 0), (pw, 28), (0, 0, 0), -1)
-        cv2.putText(img, lbl, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA)
+        cv2.putText(img, lbl, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.53, (255, 255, 255), 1, cv2.LINE_AA)
     return np.hstack([p_rgb, p_amp, p_dep]), compact
 
 
 def main():
     parser = argparse.ArgumentParser(description="Collect aligned 5-channel water/no_water dataset.")
     parser.add_argument("--user", default=getpass.getuser(), help="Collector name tag (prevents filename collisions)")
-    parser.add_argument("--scene", default="default", help="Floor/lighting tag, e.g. tile_bright, wood_dim")
+    parser.add_argument("--scene", default="default", help="Floor/lighting tag, e.g. tile_bright, carpet_dark")
     parser.add_argument("--out", type=Path, default=DEFAULT_DATASET_DIR, help="Output dataset directory")
     parser.add_argument("--floor-lut", type=Path, default=DEFAULT_FLOOR_LUT, help="Path to calib/floor_lut.npz")
     parser.add_argument("--camera", type=int, default=None, help="Override /dev/video<N> (auto-detects USB cam if omitted)")
     parser.add_argument("--topic-prefix", default="", help="Auto-discovers /ilidar_lite_* if omitted")
-    parser.add_argument("--interval", type=float, default=0.6, help="Seconds between frames in Auto-Capture mode")
     parser.add_argument("--no-raw-rgb", action="store_true", help="Skip saving full-res 1280x960 raw RGB JPG (default: saved)")
     args = parser.parse_args()
     save_raw_rgb = not args.no_raw_rgb
@@ -220,13 +246,23 @@ def main():
     counts = count_existing(out_dir)
 
     cap, cam_idx, cam_name = open_usb_camera(args.camera)
-    print(f"[CAMERA] Opened /dev/video{cam_idx} ({cam_name})")
+    ok_chk, frm_chk = cap.read()
+    if not ok_chk or frm_chk is None:
+        cap.release()
+        raise SystemExit(f"Cannot read test frame from /dev/video{cam_idx}")
+    src_h, src_w = frm_chk.shape[:2]
+    print(f"[CAMERA] Opened /dev/video{cam_idx} ({cam_name}) | actual={src_w}x{src_h}")
+    if (src_w, src_h) != (aligner.rgb_w, aligner.rgb_h):
+        print(
+            f"[WARN] Camera resolution {src_w}x{src_h} != expected {aligner.rgb_w}x{aligner.rgb_h}. "
+            f"Check USB camera (--camera <N>); frames will be resized to {aligner.rgb_w}x{aligner.rgb_h} for LUT alignment."
+        )
 
     rclpy.init()
     prefix = args.topic_prefix.strip()
     if not prefix:
         probe = Node("water_collector_probe")
-        print("[ROS2] Searching for /ilidar_lite_* ...")
+        print("[ROS2]   Searching for /ilidar_lite_* ...")
         prefix = discover_lite_prefix(probe, timeout_s=6.0)
         probe.destroy_node()
         if not prefix:
@@ -241,30 +277,34 @@ def main():
     ros_thread = Thread(target=rclpy.spin, args=(node,), daemon=True)
     ros_thread.start()
 
-    print(f"[READY] Lite={prefix} | Output={out_dir} | User={user_tag} | Scene={scene_tag}")
-    print(f"[LUT]   {aligner.out_w}x{aligner.out_h} (h={aligner.height_cm:.1f}cm, tilt={aligner.tilt_deg:.1f}deg)")
-    print(f"[COUNT] Existing: no_water={counts['no_water']}, water={counts['water']}")
-    print("Keys: [1]=no_water | [2]=water | [SPACE]=save | [a]=auto | [z]=undo | [c]=amp_scale | [q]=quit")
+    print(f"[READY]  Lite={prefix} | Output={out_dir} | User={user_tag} | Scene={scene_tag}")
+    print(f"[LUT]    {aligner.out_w}x{aligner.out_h} (h={aligner.height_cm:.1f}cm, tilt={aligner.tilt_deg:.1f}deg)")
+    print(f"[COUNT]  Existing: no_water={counts['no_water']}, water={counts['water']}")
+    print("Keys: [1]=no_water | [2]=water | [SPACE]=save 1 | [z]=undo | [q/ESC]=quit")
 
-    win_name = "5ch Water Dataset Collector"
+    win_name = "Water Dataset Collector"
     cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
 
     label = "no_water"
-    auto_mode = False
-    amp_scale = "p1_99"
-    last_auto_t = 0.0
     flash_until = 0.0
     seq = 1
     history: List[Tuple[str, Path, Path, Optional[Path]]] = []
-    status_msg = "Ready. Press [1]=no_water, [2]=water, [SPACE]=capture, [a]=auto"
+    status_msg = "Ready. Press [1]=no_water, [2]=water, [SPACE]=save, [z]=undo"
 
-    def save_sample(rgb_raw: np.ndarray, snap: Dict[str, FrameSample], aligned: Dict[str, np.ndarray], compact: np.ndarray):
+    def save_sample(
+        rgb_raw: np.ndarray,
+        rgb_ns: int,
+        snap: Dict[str, FrameSample],
+        aligned: Dict[str, np.ndarray],
+        compact: np.ndarray,
+    ):
         nonlocal seq, flash_until, status_msg
         now_dt = datetime.now()
         ts = now_dt.strftime("%Y%m%d_%H%M%S_%f")[:-3]
         sample_id = f"{ts}_{user_tag}_{scene_tag}_{seq:04d}"
         seq += 1
 
+        dt_ms = (snap["amplitude"].received_ns - rgb_ns) / 1e6
         npz_path = out_dir / label / f"{sample_id}.npz"
         prev_path = out_dir / "previews" / label / f"{sample_id}.jpg"
         raw_rgb_path: Optional[Path] = None
@@ -278,6 +318,7 @@ def main():
             "label": label,
             "user": user_tag,
             "scene": scene_tag,
+            "rgb_to_lite_ms": np.float32(dt_ms),
             "lite_stamp_ns": np.int64(snap["amplitude"].stamp_ns),
         }
         if "intensity" in aligned and "intensity" in snap:
@@ -300,6 +341,8 @@ def main():
             "timestamp": now_dt.isoformat(timespec="milliseconds"),
             "height": str(d_al.shape[0]),
             "width": str(d_al.shape[1]),
+            "rgb_src_wh": f"{rgb_raw.shape[1]}x{rgb_raw.shape[0]}",
+            "rgb_to_lite_ms": f"{dt_ms:+.1f}",
             "depth_valid_pct": f"{float((d_al > 0).mean() * 100.0):.1f}",
             "amp_median": f"{float(np.median(a_al)):.0f}",
             "lite_stamp_ns": str(snap["amplitude"].stamp_ns),
@@ -311,8 +354,8 @@ def main():
         counts[label] += 1
         history.append((label, npz_path, prev_path, raw_rgb_path))
         flash_until = time.monotonic() + 0.12
-        status_msg = f"SAVED [{label.upper()}] {sample_id} (no_water={counts['no_water']}, water={counts['water']})"
-        print(f"[SAVED] {label:8s} | total={counts['no_water']+counts['water']:4d} | {npz_path.name}")
+        status_msg = f"SAVED [{label.upper()}] dt={dt_ms:+.1f}ms | no_water={counts['no_water']}, water={counts['water']}"
+        print(f"[SAVED] {label:8s} | total={counts['no_water']+counts['water']:4d} | dt={dt_ms:+5.1f}ms | {npz_path.name}")
 
     def undo_last():
         nonlocal status_msg
@@ -332,54 +375,52 @@ def main():
 
     try:
         while True:
-            ok, rgb = cap.read()
+            ok, rgb_raw = cap.read()
             if not ok:
                 print("USB RGB read failed.")
                 break
-            snap = node.synced_snapshot()
+            rgb_ns = time.monotonic_ns()
+            snap = node.synced_snapshot(target_ns=rgb_ns)
             now = time.monotonic()
 
             if snap is None:
-                wait = cv2.resize(rgb, (800, 600), interpolation=cv2.INTER_AREA)
+                wait = cv2.resize(rgb_raw, (800, 600), interpolation=cv2.INTER_AREA)
                 cv2.putText(wait, "Waiting for HYBO Lite ROS 2 frames...", (20, 45), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
                 cv2.imshow(win_name, wait)
                 if (cv2.waitKey(10) & 0xFF) in (ord("q"), 27):
                     break
                 continue
 
+            rgb_for_lut = (
+                rgb_raw
+                if (rgb_raw.shape[1], rgb_raw.shape[0]) == (aligner.rgb_w, aligner.rgb_h)
+                else cv2.resize(rgb_raw, (aligner.rgb_w, aligner.rgb_h), interpolation=cv2.INTER_AREA)
+            )
             depth = snap["depth"].data
             amp = snap["amplitude"].data
             inten = snap["intensity"].data if "intensity" in snap else None
-            aligned = aligner.align(rgb, depth, amp, inten)
-            panels, compact = make_preview_panels(aligned, amp_scale)
+            aligned = aligner.align(rgb_for_lut, depth, amp, inten)
+            panels, compact = make_preview_panels(aligned, amp, aligner.crop)
 
-            # Auto-capture trigger (only when Lite frame is fresh < 0.5s old)
-            lite_age_s = (time.monotonic_ns() - snap["amplitude"].received_ns) / 1e9
-            if auto_mode and lite_age_s < 0.5 and (now - last_auto_t) >= args.interval:
-                save_sample(rgb, snap, aligned, compact)
-                last_auto_t = now
-
-            # Top label banner (unmistakable color coding: blue/teal = no_water, red/orange = water)
             w = panels.shape[1]
             top_bar = np.zeros((54, w, 3), dtype=np.uint8)
             if label == "water":
-                top_bar[:] = (20, 40, 190)  # bright red-orange in BGR
+                top_bar[:] = (20, 40, 190)
                 lbl_txt = "LABEL: [2] WATER"
             else:
-                top_bar[:] = (130, 95, 20)  # calm teal/blue in BGR
+                top_bar[:] = (130, 95, 20)
                 lbl_txt = "LABEL: [1] NO_WATER"
-            auto_txt = f"AUTO: ON ({args.interval:.1f}s)" if auto_mode else "AUTO: OFF"
+            dt_live_ms = (snap["amplitude"].received_ns - rgb_ns) / 1e6
             cnt_txt = f"no_water: {counts['no_water']}  |  water: {counts['water']}  |  total: {counts['no_water'] + counts['water']}"
-            cv2.putText(top_bar, f"{lbl_txt}   |   {auto_txt}", (14, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.82, (255, 255, 255), 2, cv2.LINE_AA)
+            cv2.putText(top_bar, f"{lbl_txt}   (sync {dt_live_ms:+.0f}ms)", (14, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.80, (255, 255, 255), 2, cv2.LINE_AA)
             cv2.putText(top_bar, cnt_txt, (w - 430, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.68, (240, 255, 240), 2, cv2.LINE_AA)
 
-            # Bottom controls bar
             bot_bar = np.full((52, w, 3), 26, dtype=np.uint8)
             cv2.putText(bot_bar, f"User:{user_tag}  Scene:{scene_tag}  |  {status_msg}", (12, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (140, 255, 190), 1, cv2.LINE_AA)
             cv2.putText(
                 bot_bar,
-                "Keys: [1]no_water  [2]water  [SPACE]Save 1  [a]Auto ON/OFF  [z]Undo  [c]AmpScale  [q]Quit",
-                (12, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (215, 215, 215), 1, cv2.LINE_AA,
+                "Keys:  [1] NO_WATER   |   [2] WATER   |   [SPACE] Save 1   |   [z] Undo   |   [q/ESC] Quit",
+                (12, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (220, 220, 220), 1, cv2.LINE_AA,
             )
 
             frame_vis = np.vstack([top_bar, panels, bot_bar])
@@ -392,22 +433,14 @@ def main():
                 break
             elif key == ord("1"):
                 label = "no_water"
-                auto_mode = False  # safety: pause auto when switching label!
-                status_msg = "Switched to NO_WATER (Auto paused for safety)"
+                status_msg = "Switched to NO_WATER"
             elif key == ord("2"):
                 label = "water"
-                auto_mode = False  # safety: pause auto when switching label!
-                status_msg = "Switched to WATER (Auto paused for safety)"
+                status_msg = "Switched to WATER"
             elif key == 32:  # SPACE
-                save_sample(rgb, snap, aligned, compact)
-            elif key == ord("a"):
-                auto_mode = not auto_mode
-                last_auto_t = 0.0
-                status_msg = f"Auto-Capture {'STARTED' if auto_mode else 'STOPPED'} for [{label.upper()}]"
+                save_sample(rgb_raw, rgb_ns, snap, aligned, compact)
             elif key == ord("z"):
                 undo_last()
-            elif key == ord("c"):
-                amp_scale = "log" if amp_scale == "p1_99" else "p1_99"
     finally:
         cap.release()
         cv2.destroyAllWindows()

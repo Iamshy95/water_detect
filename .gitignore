@@ -5,6 +5,10 @@ runs/
 *.pt
 *.pth
 
+# Local training/inference scripts (not needed for data collection)
+train_5ch.py
+live_infer.py
+
 # Python & IDE caches
 __pycache__/
 *.py[cod]
