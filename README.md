@@ -23,7 +23,9 @@ water_detect/
 
 ---
 
-## 2. 최초 1회 설치 (Ubuntu + ROS 2 Jazzy)
+## 2. 최초 1회 설치 (Ubuntu 24.04 + ROS 2 Jazzy)
+
+> **Ubuntu 22.04 + ROS 2 Humble** 환경에서도 동일하게 동작합니다. 아래 명령어에서 `/opt/ros/jazzy/setup.bash` 만 `/opt/ros/humble/setup.bash` 로 바꿔 실행하세요.
 
 ### 2-1. HYBO iTFS-LITE-3 ROS 2 드라이버 설치
 ```bash
@@ -75,15 +77,15 @@ ros2 launch ilidar_lite_ros2 lite.launch.py
 ```
 
 ### 터미널 2: 데이터 수집기 실행
-`--user` 에 이름(영문), `--scene` 에 바닥/조명 태그를 적어 실행합니다. (외장 USB RGB 카메라는 자동 탐지됩니다.)
+`--user` 에 이름(영문), `--scene` 에 바닥 이름을 적어 실행합니다. (외장 USB RGB 카메라는 자동 탐지됩니다.)
 
 ```bash
 source /opt/ros/jazzy/setup.bash
 cd ~/water_detect
-python3 collect_dataset.py --user <이름> --scene <장면태그>
+python3 collect_dataset.py --user <이름> --scene <바닥이름>
 ```
 
-- `--scene` 예시: `tile_bright`, `tile_dim`, `wood_window`, `corridor`
+- `--scene` 예시: `tile1`, `carpet`, `wood`, `corridor` *(바닥 1종당 한 번만 실행해서 밝음/어두움 120장을 그대로 이어서 촬영하면 됩니다)*
 - 외장 카메라 대신 내장 웹캠이 잡히는 경우 `--camera <번호>` 로 `/dev/videoN` 을 직접 지정하세요.
 
 ### 조작 키
@@ -98,7 +100,7 @@ python3 collect_dataset.py --user <이름> --scene <장면태그>
 - 화면은 겹침 없는 3분할 (**`RGB` | `Amp 2D Gauss` | `Depth`**) 로 표시되며, 저장 파일(`.npz`)에는 전처리 없는 **100% 원본 RAW 데이터**가 저장됩니다.
 
 ### 데이터 촬영 가이드 (바닥 1종당 120장 기준)
-- **`--scene` 명명 규칙**: `<바닥종류>_<bright/dark>` (예: `tile_bright`, `tile_dark`, `carpet_bright`, `wood_dark`)
+- **`--scene` 입력**: 바닥 종류 이름만 입력 (예: `tile1`, `carpet`, `wood` — 조명 유무는 따로 태그 안 나눠도 됩니다)
 - **거치대는 항상 바닥에 평평하게 밀착**시켜 촬영하세요.
 
 | 구분 | 목표 장수 | 구성 |
@@ -111,8 +113,19 @@ python3 collect_dataset.py --user <이름> --scene <장면태그>
   2. 물을 **`소 → 중 → 대`** 순서로 조금씩 더 부어가며 각 단계마다 20장씩 촬영 (`밝음 물체X 5 + 물체O 5` → `어두움 물체X 5 + 물체O 5`)
   3. *(물의 양 '소'는 걸레로 닦은 극박 물막 말고, 실제로 고여 있는 작은 물방울/소량 웅덩이 기준으로 촬영)*
 
-### 데이터 업로드
-촬영 완료 후 생성되는 `dataset/` 폴더를 압축하여 아래 공유 드라이브에 업로드해 주세요. (파일명에 `날짜_시간_이름_장면` 이 포함되어 있어 폴더를 합쳐도 중복되지 않습니다.)
+### 저장 위치 및 데이터 업로드
+촬영된 데이터는 기본적으로 **`~/water_detect/dataset/`** 폴더에 아래 구조로 자동 저장됩니다:
+
+```text
+~/water_detect/dataset/
+├── no_water/*.npz     # 물 없음 (정렬 218×160 + 원본 Lite 320×240 RAW)
+├── water/*.npz        # 물 있음 (정렬 218×160 + 원본 Lite 320×240 RAW)
+├── raw_rgb/           # 원본 풀해상도 RGB (1280×960 JPG)
+├── previews/          # 육안 검수용 3분할 썸네일 JPG
+└── manifest.csv       # 촬영 메타데이터 (라벨·사용자·바닥·동기화 시간차)
+```
+
+촬영 완료 후 `~/water_detect/dataset/` 폴더 전체를 압축(`zip`)하여 아래 공유 드라이브에 업로드해 주세요. (파일명에 `날짜_시간_이름_바닥` 이 포함되어 있어 합쳐도 중복되지 않습니다.)
 
 - **공유 Google Drive 링크**: *(추후 추가 예정)*
 
