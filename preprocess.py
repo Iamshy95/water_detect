@@ -290,11 +290,13 @@ def _try_open_camera(idx: int, width: int, height: int, fps: int):
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
     cap.set(cv2.CAP_PROP_FPS, fps)
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-    ok, frame = cap.read()
-    if not ok or frame is None or frame.size == 0:
-        cap.release()
-        return None
-    return cap
+    # Retry a few frames for slow USB controllers on cold start
+    for _ in range(5):
+        ok, frame = cap.read()
+        if ok and frame is not None and frame.size > 0:
+            return cap
+    cap.release()
+    return None
 
 
 def open_usb_camera(
@@ -310,17 +312,22 @@ def open_usb_camera(
             raise RuntimeError(f"Failed to open /dev/video{camera_idx} ({dev_map.get(camera_idx, 'unknown')})")
         return cap, camera_idx, dev_map.get(camera_idx, f"video{camera_idx}")
 
-    # Prioritize external USB cameras over built-in laptop webcams
+    # Priority 1: explicit "usb camera" (matches our rig's external USB camera on ANY laptop brand)
+    # Priority 2: other non-builtin cameras
+    # Priority 3: built-in laptop webcams (last resort)
+    preferred: List[Tuple[int, str]] = []
     external: List[Tuple[int, str]] = []
     fallback: List[Tuple[int, str]] = []
     for idx, name in devs:
         low = name.lower()
-        if any(k in low for k in BUILTIN_CAM_KEYWORDS):
+        if "usb camera" in low or "usb2.0" in low:
+            preferred.append((idx, name))
+        elif any(k in low for k in BUILTIN_CAM_KEYWORDS) or "webcam" in low or "easycamera" in low:
             fallback.append((idx, name))
         else:
             external.append((idx, name))
 
-    for group in (external, fallback):
+    for group in (preferred, external, fallback):
         for idx, name in group:
             cap = _try_open_camera(idx, width, height, fps)
             if cap is not None:
