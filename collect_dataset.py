@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Clean 5-channel (RGB + Depth + Amplitude) water dataset collector.
 
-Displays 3 non-overlapping panels side-by-side:
-  [RGB (218x160)] | [Amp 2D Gauss (applied on full 320x240 then cropped)] | [Depth]
+Displays a clean 2x2 non-overlapping grid:
+  [RGB (218x160)]                  | [Amp (Grayscale, sqrt gamma)]
+  [Amp 2D Gauss (Grayscale)]       | [Depth]
 
 Saved data (.npz) is ALWAYS 100% untouched RAW (uint8 RGB + uint16 Depth/Amp/Int),
 aligned via calib/floor_lut.npz with nearest-timestamp RGB-Lite matching.
@@ -178,43 +179,57 @@ def count_existing(out_dir: Path) -> Dict[str, int]:
     return counts
 
 
-def colorize_amp_gauss_full(amp_raw_u16: np.ndarray, crop: Tuple[int, int, int, int]) -> np.ndarray:
-    """Apply 2D Gaussian ratio on FULL 320x240 raw Amplitude first, then crop to 218x160.
+def render_amp_gray(amp_u16: np.ndarray) -> np.ndarray:
+    """Natural grayscale IR view using gentle sqrt gamma (keeps far floor visible + water contrast)."""
+    a = amp_u16.astype(np.float32)
+    valid = (amp_u16 > 0) & (amp_u16 < 65535)
+    if np.any(valid):
+        s = np.sqrt(a)
+        lo = float(np.percentile(s[valid], 1))
+        hi = max(float(np.percentile(s[valid], 99)), lo + 1.0)
+        u8 = (np.clip((s - lo) / (hi - lo), 0.0, 1.0) * 255.0).astype(np.uint8)
+    else:
+        u8 = np.zeros(amp_u16.shape, dtype=np.uint8)
+    return cv2.cvtColor(u8, cv2.COLOR_GRAY2BGR)
 
-    Running Gaussian before cropping uses real outer Lite pixels instead of mirror padding,
-    keeping edge/corner water puddles crisp with zero boundary artifacts (~0.15 ms).
-    """
+
+def render_amp_gauss_gray_full(amp_raw_u16: np.ndarray, crop: Tuple[int, int, int, int]) -> np.ndarray:
+    """Apply 2D Gaussian ratio on FULL 320x240 raw Amplitude first, crop to 218x160, show in grayscale."""
     a = amp_raw_u16.astype(np.float32)
     bg = cv2.GaussianBlur(a, (0, 0), sigmaX=15, sigmaY=15)
     ratio = a / (bg + np.float32(1.0)) - np.float32(1.0)
     x0, y0, x1, y1 = crop
     r_crop = ratio[y0:y1, x0:x1]
     u8 = (np.clip((r_crop + 0.25) / 0.50, 0.0, 1.0) * 255.0).astype(np.uint8)
-    return cv2.applyColorMap(u8, cv2.COLORMAP_INFERNO)
+    return cv2.cvtColor(u8, cv2.COLOR_GRAY2BGR)
 
 
 def make_preview_panels(
     aligned: Dict[str, np.ndarray], amp_raw: np.ndarray, crop: Tuple[int, int, int, int]
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Return (3-panel live display 1260x308, compact preview 654x160) — NO blending."""
+    """Return (2x2 live display 872x640, compact 2x2 preview 436x320) — NO blending."""
     rgb = aligned["rgb"]
-    amp_g = colorize_amp_gauss_full(amp_raw, crop)
+    amp_raw_g = render_amp_gray(aligned["amplitude"])
+    amp_gauss_g = render_amp_gauss_gray_full(amp_raw, crop)
     dep_v = colorize_depth(aligned["depth"])
 
-    compact = np.hstack([rgb, amp_g, dep_v])
+    compact = np.vstack([np.hstack([rgb, amp_raw_g]), np.hstack([amp_gauss_g, dep_v])])
 
-    pw, ph = 420, 308
-    p_rgb = cv2.resize(rgb, (pw, ph), interpolation=cv2.INTER_LINEAR)
-    p_amp = cv2.resize(amp_g, (pw, ph), interpolation=cv2.INTER_LINEAR)
-    p_dep = cv2.resize(dep_v, (pw, ph), interpolation=cv2.INTER_LINEAR)
-    for img, lbl in (
-        (p_rgb, f"RGB ({rgb.shape[1]}x{rgb.shape[0]})"),
-        (p_amp, "Amp 2D Gauss (full 320x240 -> crop)"),
-        (p_dep, "Depth"),
-    ):
-        cv2.rectangle(img, (0, 0), (pw, 28), (0, 0, 0), -1)
-        cv2.putText(img, lbl, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.53, (255, 255, 255), 1, cv2.LINE_AA)
-    return np.hstack([p_rgb, p_amp, p_dep]), compact
+    pw, ph = 436, 320
+    items = [
+        (rgb, f"RGB ({rgb.shape[1]}x{rgb.shape[0]})"),
+        (amp_raw_g, "Amp (Grayscale)"),
+        (amp_gauss_g, "Amp 2D Gauss (Grayscale)"),
+        (dep_v, "Depth"),
+    ]
+    tiles = []
+    for img, lbl in items:
+        up = cv2.resize(img, (pw, ph), interpolation=cv2.INTER_LINEAR)
+        cv2.rectangle(up, (0, 0), (pw, 28), (0, 0, 0), -1)
+        cv2.putText(up, lbl, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (255, 255, 255), 1, cv2.LINE_AA)
+        tiles.append(up)
+    grid = np.vstack([np.hstack([tiles[0], tiles[1]]), np.hstack([tiles[2], tiles[3]])])
+    return grid, compact
 
 
 def main():
@@ -412,15 +427,15 @@ def main():
                 lbl_txt = "LABEL: [1] NO_WATER"
             dt_live_ms = (snap["amplitude"].received_ns - rgb_ns) / 1e6
             cnt_txt = f"no_water: {counts['no_water']}  |  water: {counts['water']}  |  total: {counts['no_water'] + counts['water']}"
-            cv2.putText(top_bar, f"{lbl_txt}   (sync {dt_live_ms:+.0f}ms)", (14, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.80, (255, 255, 255), 2, cv2.LINE_AA)
-            cv2.putText(top_bar, cnt_txt, (w - 430, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.68, (240, 255, 240), 2, cv2.LINE_AA)
+            cv2.putText(top_bar, f"{lbl_txt}  ({dt_live_ms:+.0f}ms)", (12, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (255, 255, 255), 2, cv2.LINE_AA)
+            cv2.putText(top_bar, cnt_txt, (w - 415, 36), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (240, 255, 240), 2, cv2.LINE_AA)
 
             bot_bar = np.full((52, w, 3), 26, dtype=np.uint8)
-            cv2.putText(bot_bar, f"User:{user_tag}  Scene:{scene_tag}  |  {status_msg}", (12, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (140, 255, 190), 1, cv2.LINE_AA)
+            cv2.putText(bot_bar, f"User:{user_tag}  Scene:{scene_tag}  |  {status_msg}", (12, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (140, 255, 190), 1, cv2.LINE_AA)
             cv2.putText(
                 bot_bar,
                 "Keys:  [1] NO_WATER   |   [2] WATER   |   [SPACE] Save 1   |   [z] Undo   |   [q/ESC] Quit",
-                (12, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (220, 220, 220), 1, cv2.LINE_AA,
+                (12, 42), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (220, 220, 220), 1, cv2.LINE_AA,
             )
 
             frame_vis = np.vstack([top_bar, panels, bot_bar])
