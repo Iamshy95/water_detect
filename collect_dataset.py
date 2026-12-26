@@ -58,7 +58,7 @@ def sanitize_tag(text: str, fallback: str = "default") -> str:
 
 
 def decode_ros_image_u16(msg: Image, slot: str) -> FrameSample:
-    """Decode ROS 2 Image strictly enforcing 16-bit RAW (mono16) for ToF quality."""
+    """Decode ROS 2 Image strictly enforcing 16-bit RAW (mono16) for Depth/Amp/Int."""
     enc = msg.encoding.lower()
     if enc != "mono16":
         raise ValueError(
@@ -69,6 +69,24 @@ def decode_ros_image_u16(msg: Image, slot: str) -> FrameSample:
     arr = np.ndarray(
         (msg.height, msg.width), dtype=dtype, buffer=msg.data, strides=(msg.step, 2)
     ).astype(np.uint16, copy=True)
+    stamp_ns = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+    return FrameSample(time.monotonic_ns(), stamp_ns, arr)
+
+
+def decode_ros_confidence(msg: Image) -> FrameSample:
+    """Decode confidence/image_raw preserving native mono16 (RAW_16) or mono8 (MASK_1)."""
+    enc = msg.encoding.lower()
+    if enc == "mono16":
+        dtype = np.dtype(">u2" if msg.is_bigendian else "<u2")
+        arr = np.ndarray(
+            (msg.height, msg.width), dtype=dtype, buffer=msg.data, strides=(msg.step, 2)
+        ).astype(np.uint16, copy=True)
+    elif enc == "mono8":
+        arr = np.ndarray(
+            (msg.height, msg.width), dtype=np.uint8, buffer=msg.data, strides=(msg.step, 1)
+        ).copy()
+    else:
+        raise ValueError(f"Unsupported confidence encoding {msg.encoding!r}; expected 'mono16' or 'mono8'")
     stamp_ns = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
     return FrameSample(time.monotonic_ns(), stamp_ns, arr)
 
@@ -93,8 +111,8 @@ class LiteCollectorSub(Node):
         super().__init__("water_dataset_collector")
         self.prefix = prefix.rstrip("/")
         self._lock = Lock()
-        self._bufs = {k: deque(maxlen=20) for k in ("depth", "amplitude", "intensity")}
-        for slot in ("depth", "amplitude", "intensity"):
+        self._bufs = {k: deque(maxlen=20) for k in ("depth", "amplitude", "intensity", "confidence")}
+        for slot in ("depth", "amplitude", "intensity", "confidence"):
             self.create_subscription(
                 Image,
                 f"{self.prefix}/{slot}/image_raw",
@@ -104,7 +122,7 @@ class LiteCollectorSub(Node):
 
     def _on_img(self, slot: str, msg: Image):
         try:
-            sample = decode_ros_image_u16(msg, slot)
+            sample = decode_ros_confidence(msg) if slot == "confidence" else decode_ros_image_u16(msg, slot)
             with self._lock:
                 self._bufs[slot].append(sample)
         except Exception as exc:
@@ -115,7 +133,7 @@ class LiteCollectorSub(Node):
         with self._lock:
             if not self._bufs["depth"] or not self._bufs["amplitude"]:
                 return None
-            req = [k for k in ("depth", "amplitude", "intensity") if self._bufs[k]]
+            req = [k for k in ("depth", "amplitude", "intensity", "confidence") if self._bufs[k]]
             common = set.intersection(*(set(s.stamp_ns for s in self._bufs[k]) for k in req))
             if common:
                 # Build candidate bundles for every synced ROS timestamp
@@ -152,6 +170,7 @@ MANIFEST_FIELDS = [
     "rgb_to_lite_ms",
     "depth_valid_pct",
     "amp_median",
+    "conf_dtype",
     "lite_stamp_ns",
     "npz_relpath",
 ]
@@ -341,6 +360,9 @@ def main():
         if "intensity" in aligned and "intensity" in snap:
             save_dict["intensity_aligned"] = aligned["intensity"]
             save_dict["intensity_raw"] = snap["intensity"].data
+        if "confidence" in aligned and "confidence" in snap:
+            save_dict["confidence_aligned"] = aligned["confidence"]
+            save_dict["confidence_raw"] = snap["confidence"].data
 
         np.savez_compressed(npz_path, **save_dict)
         cv2.imwrite(str(prev_path), compact, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
@@ -362,6 +384,7 @@ def main():
             "rgb_to_lite_ms": f"{dt_ms:+.1f}",
             "depth_valid_pct": f"{float((d_al > 0).mean() * 100.0):.1f}",
             "amp_median": f"{float(np.median(a_al)):.0f}",
+            "conf_dtype": str(snap["confidence"].data.dtype) if "confidence" in snap else "none",
             "lite_stamp_ns": str(snap["amplitude"].stamp_ns),
             "npz_relpath": str(npz_path.relative_to(out_dir)),
         }
@@ -416,7 +439,8 @@ def main():
             depth = snap["depth"].data
             amp = snap["amplitude"].data
             inten = snap["intensity"].data if "intensity" in snap else None
-            aligned = aligner.align(rgb_for_lut, depth, amp, inten)
+            conf = snap["confidence"].data if "confidence" in snap else None
+            aligned = aligner.align(rgb_for_lut, depth, amp, inten, conf)
             panels, compact = make_preview_panels(aligned, amp, aligner.crop)
 
             w = panels.shape[1]

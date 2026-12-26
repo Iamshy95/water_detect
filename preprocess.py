@@ -243,6 +243,7 @@ class FloorLutAligner:
         depth_u16: np.ndarray,
         amp_u16: np.ndarray,
         int_u16: Optional[np.ndarray] = None,
+        conf_arr: Optional[np.ndarray] = None,
     ) -> Dict[str, np.ndarray]:
         import cv2
 
@@ -263,6 +264,8 @@ class FloorLutAligner:
         }
         if int_u16 is not None:
             out["intensity"] = int_u16[y0:y1, x0:x1].copy()
+        if conf_arr is not None:
+            out["confidence"] = conf_arr[y0:y1, x0:x1].copy()
         return out
 
 
