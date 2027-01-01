@@ -627,9 +627,9 @@ def make_preview_panels(
         up = cv2.resize(img, (pw, ph), interpolation=cv2.INTER_LINEAR)
         if show_guides and want_guide and polylines:
             draw_distance_guidelines(up, polylines, active_distance=active_distance)
-        cv2.rectangle(up, (0, 0), (pw, 28), (0, 0, 0), -1)
-        cv2.putText(up, lbl, (8, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.56, (255, 255, 255), 1, cv2.LINE_AA)
-        tiles.append(up)
+        hdr = np.full((24, pw, 3), 12, dtype=np.uint8)
+        cv2.putText(hdr, lbl, (8, 17), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 1, cv2.LINE_AA)
+        tiles.append(np.vstack([hdr, up]))
     grid = np.vstack([np.hstack([tiles[0], tiles[1]]), np.hstack([tiles[2], tiles[3]])])
     return grid, compact
 

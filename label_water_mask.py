@@ -45,9 +45,10 @@ CLS_OTHER = 2
 CLS_IGNORE = 255
 
 CLASS_INFO = {
-    CLS_WATER: ("WATER (1)", (30, 230, 60)),       # BGR Green
-    CLS_OTHER: ("OTHER (2)", (30, 145, 255)),      # BGR Orange
-    CLS_IGNORE: ("IGNORE (255)", (215, 70, 230)),  # BGR Magenta
+    CLS_FLOOR: ("FLOOR/ERASE (0)", (210, 210, 210)),  # Gray (Eraser)
+    CLS_WATER: ("WATER (1)", (30, 230, 60)),          # BGR Green
+    CLS_OTHER: ("OTHER (2)", (30, 145, 255)),         # BGR Orange
+    CLS_IGNORE: ("IGNORE (255)", (215, 70, 230)),     # BGR Magenta
 }
 
 
@@ -167,6 +168,15 @@ class MaskLabeler:
         self.scale = 3
         self.pw, self.ph = self.w * self.scale, self.h * self.scale  # 654 x 480 per panel
 
+        # Precompute high-res (654x480) LUT maps directly into 1280x960 raw_rgb for razor-sharp labeling
+        with np.load(floor_lut, allow_pickle=True) as fl:
+            x0, y0, x1, y1 = self.crop
+            u_full = fl["floor_u_map"].astype(np.float32)[y0:y1, x0:x1]
+            v_full = fl["floor_v_map"].astype(np.float32)[y0:y1, x0:x1]
+        self._u_hi = cv2.resize(u_full, (self.pw, self.ph), interpolation=cv2.INTER_LINEAR)
+        self._v_hi = cv2.resize(v_full, (self.pw, self.ph), interpolation=cv2.INTER_LINEAR)
+        self._rgb_src_hi = False
+
         # Collect target (cls_folder, npz_path) entries
         entries: List[Tuple[str, Path]] = []
         folders = ["water", "no_water"] if scope == "all" else [scope]
@@ -269,6 +279,23 @@ class MaskLabeler:
 
         self.ratio = compute_amp_gauss_ratio(amp_raw, self.crop)
         self._rgb_raw_aligned = rgb
+        # Use full-res 1280x960 raw_rgb warped cleanly to 654x480 if available
+        raw_jpg = self.data_dir / "raw_rgb" / fld / f"{p.stem}.jpg"
+        self._rgb_hires = None
+        if raw_jpg.exists():
+            raw_bgr = cv2.imread(str(raw_jpg), cv2.IMREAD_COLOR)
+            if raw_bgr is not None:
+                if (raw_bgr.shape[1], raw_bgr.shape[0]) != (1280, 960):
+                    raw_bgr = cv2.resize(raw_bgr, (1280, 960), interpolation=cv2.INTER_AREA)
+                self._rgb_hires = cv2.remap(
+                    raw_bgr,
+                    self._u_hi,
+                    self._v_hi,
+                    interpolation=cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_CONSTANT,
+                    borderValue=(0, 0, 0),
+                )
+        self._rgb_src_hi = self._rgb_hires is not None
         self._amp_raw_u16 = amp_raw
         self._amp_aligned_u16 = amp_al
         self._dep_aligned_u16 = dep_al
@@ -294,10 +321,16 @@ class MaskLabeler:
         self.drawing_r = False
 
     def _refresh_views(self):
-        rgb = self._rgb_raw_aligned
-        if self.bright_rgb:
-            rgb = np.clip(rgb.astype(np.float32) * 2.4 + 20.0, 0, 255).astype(np.uint8)
-        self.rgb_disp = cv2.resize(rgb, (self.pw, self.ph), interpolation=cv2.INTER_LINEAR)
+        if self._rgb_hires is not None:
+            rgb = self._rgb_hires
+            if self.bright_rgb:
+                rgb = np.clip(rgb.astype(np.float32) * 2.4 + 20.0, 0, 255).astype(np.uint8)
+            self.rgb_disp = rgb.copy()
+        else:
+            rgb = self._rgb_raw_aligned
+            if self.bright_rgb:
+                rgb = np.clip(rgb.astype(np.float32) * 2.4 + 20.0, 0, 255).astype(np.uint8)
+            self.rgb_disp = cv2.resize(rgb, (self.pw, self.ph), interpolation=cv2.INTER_LINEAR)
 
         if self.view_idx == 0:
             u8 = (np.clip((self.ratio + 0.22) / 0.44, 0.0, 1.0) * 255.0).astype(np.uint8)
@@ -346,7 +379,8 @@ class MaskLabeler:
         return True
 
     def _screen_to_img(self, x: int, y: int) -> Optional[Tuple[int, int]]:
-        y_img = y - 54
+        # 54px top status bar + 26px separate panel header bar (no pixels covered!)
+        y_img = y - 80
         if y_img < 0 or y_img >= self.ph:
             return None
         x_local = x if x < self.pw else (x - self.pw)
@@ -481,7 +515,8 @@ class MaskLabeler:
             if self.overlay_alpha > 0:
                 painted = vis.copy()
                 any_px = False
-                for c, (_, bgr) in CLASS_INFO.items():
+                for c in (CLS_WATER, CLS_OTHER, CLS_IGNORE):
+                    bgr = CLASS_INFO[c][1]
                     if np.any(cls_masks[c]):
                         painted[cls_masks[c]] = bgr
                         any_px = True
@@ -515,11 +550,12 @@ class MaskLabeler:
             else:
                 cv2.drawMarker(vis, (cx, cy), active_color, cv2.MARKER_CROSS, 12, 1)
 
-            cv2.rectangle(vis, (0, 0), (self.pw, 26), (0, 0, 0), -1)
-            cv2.putText(vis, title, (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 1, cv2.LINE_AA)
-            return vis
+            hdr = np.full((26, self.pw, 3), 12, dtype=np.uint8)
+            cv2.putText(hdr, title, (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 1, cv2.LINE_AA)
+            return np.vstack([hdr, vis])
 
-        left = paint_overlay(self.rgb_disp, "RGB (218x160) [h]=bright" + (" ON" if self.bright_rgb else ""))
+        rgb_lbl = "RGB High-Res (1280->654x480)" if self._rgb_src_hi else "RGB (218x160)"
+        left = paint_overlay(self.rgb_disp, f"{rgb_lbl} [h]=bright" + (" ON" if self.bright_rgb else ""))
         right = paint_overlay(self.tof_disp, getattr(self, "_tof_title", "Amp 2D Gauss"))
         body = np.hstack([left, right])
         w_tot = body.shape[1]
@@ -554,7 +590,7 @@ class MaskLabeler:
         bot = np.full((34, w_tot, 3), 20, dtype=np.uint8)
         cv2.putText(
             bot,
-            "[1]Water [2]Other [3]Ignore | [l]Lasso [p]Poly [b]Brush [m]Box | [v]View [h]Bright [f]Hard | [z]Undo [c]Clear [o]Overlay | [SPACE]Save+Next [n]Skip [a]Prev [q]Quit",
+            "[0]Erase [1]Water [2]Other [3]Ignore | [l]Lasso [p]Poly [b]Brush | [v]View [h]Bright [f]Hard | [z]Undo [c]Clear | [SPACE]Save+Next [<-/a]Prev [->/n]Skip [q]Quit",
             (10, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (220, 220, 220), 1, cv2.LINE_AA,
         )
         return np.vstack([top, body, bot])
@@ -566,11 +602,52 @@ class MaskLabeler:
         try:
             while True:
                 cv2.imshow(win, self._render())
-                key = cv2.waitKey(20) & 0xFF
+                raw_key = cv2.waitKeyEx(20)
+                if raw_key == -1:
+                    continue
+
+                # Check extended special keys BEFORE masking to 8-bit ASCII
+                # (X11 Left Arrow 0xFF51 & 0xFF == 0x51 == 'Q' would otherwise trigger quit!)
+                if raw_key in (65361, 2424832, 65288, 8):  # Left Arrow / Backspace
+                    if self.idx > 0:
+                        self.idx -= 1
+                        self._load_current()
+                    else:
+                        self.status = "Already at first image (#1)."
+                    continue
+                if raw_key in (65363, 2555904):  # Right Arrow
+                    if self.idx + 1 < len(self.entries):
+                        self.idx += 1
+                        self._load_current()
+                    else:
+                        self.status = "Already at last image."
+                    continue
+                if raw_key >= 256:
+                    continue
+
+                key = raw_key
+                if ord("A") <= key <= ord("Z"):
+                    key = key + 32
+
                 if key in (ord("q"), 27):
                     if self.mask.max() > 0:
                         self._save_current(allow_empty_water=True)
                     break
+                elif key == ord("a"):
+                    if self.idx > 0:
+                        self.idx -= 1
+                        self._load_current()
+                    else:
+                        self.status = "Already at first image (#1)."
+                elif key == ord("n"):
+                    if self.idx + 1 < len(self.entries):
+                        self.idx += 1
+                        self._load_current()
+                    else:
+                        self.status = "Already at last image."
+                elif key == ord("0"):
+                    self.active_cls = CLS_FLOOR
+                    self.status = "Active class -> FLOOR / ERASER (0) [L-drag to erase]"
                 elif key == ord("1"):
                     self.active_cls = CLS_WATER
                     self.status = "Active class -> WATER (1) [Green]"
@@ -646,14 +723,6 @@ class MaskLabeler:
                             self._load_current()
                         else:
                             self.status = f"ALL DONE! ({self._done_count()}/{len(self.entries)} saved). Press q to exit."
-                elif key == ord("n"):
-                    if self.idx + 1 < len(self.entries):
-                        self.idx += 1
-                        self._load_current()
-                elif key == ord("a"):
-                    if self.idx > 0:
-                        self.idx -= 1
-                        self._load_current()
         finally:
             cv2.destroyAllWindows()
             print(f"[DONE] Labeled masks in {self.data_dir / 'masks'}: {self._done_count()}/{len(self.entries)} (hard={len(self.hard_stems)})")
